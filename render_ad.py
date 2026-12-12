@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, features
 import numpy as np
 
 try:
@@ -30,7 +30,7 @@ HAS_RAQM = features.check("raqm")
 
 W, H = 1080, 1920
 FPS = 30
-OVERSAMPLE = 1.12
+OVERSAMPLE = 1.10
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 FONT_DIR = os.path.join(_HERE, "fonts") if os.path.isdir(os.path.join(_HERE, "fonts")) else _HERE
@@ -331,6 +331,57 @@ def _paste(arr, rgba, x, y):
 
 
 # ----------------------------------------------------------------------- main
+def _grade_lut():
+    """One 768-entry table: gentle contrast + a touch of warmth. C-speed, no arrays."""
+    r, g, b = [], [], []
+    for v in range(256):
+        x = v / 255.0
+        y = min(max((x - 0.5) * 1.07 + 0.5, 0.0), 1.0)
+        r.append(int(min(255, y * 255 * 1.015)))
+        g.append(int(y * 255))
+        b.append(int(min(255, y * 255 * 0.985)))
+    return r + g + b
+
+
+GRADE_LUT = _grade_lut()
+
+
+def _multiplier(pal):
+    """uint8 RGB multiplier carrying the vignette + the lower-half text band."""
+    y, x = np.ogrid[:H, :W]
+    cx, cy = W / 2, H * 0.46
+    r = np.sqrt(((x - cx) / (W * 0.80)) ** 2 + ((y - cy) / (H * 0.68)) ** 2)
+    v = 1.0 - 0.38 * np.clip(r - 0.45, 0, None) ** 1.5
+    v = np.clip(v, 0.45, 1.0)
+    band = np.zeros((H, W), dtype=np.float32)
+    y0, y1 = int(H * 0.34), int(H * 0.97)
+    ramp = np.linspace(0, 1, y1 - y0, dtype=np.float32) ** 1.5
+    band[y0:y1, :] = (0.56 * ramp)[:, None]
+    m = (v * (1.0 - band) * 255).astype(np.uint8)
+    return Image.fromarray(np.dstack([m, m, m]), "RGB")
+
+
+class SceneCache:
+    """Keep at most two oversampled source photos in memory."""
+
+    def __init__(self, paths, ow, oh, keep=2):
+        self.paths, self.ow, self.oh, self.keep = paths, ow, oh, keep
+        self.cache = {}
+        self.order = []
+
+    def get(self, i):
+        if i in self.cache:
+            return self.cache[i]
+        im = cover(Image.open(self.paths[i]), self.ow, self.oh)
+        self.cache[i] = im
+        self.order.append(i)
+        while len(self.order) > self.keep:
+            old = self.order.pop(0)
+            if old != i:
+                self.cache.pop(old, None)
+        return im
+
+
 def render(cfg, out_path, music=None, progress=None, start=0, end=None):
     pal = dict(DEFAULTS)
     pal.update(cfg.get("palette") or derive_palette(cfg.get("logo")))
@@ -342,20 +393,45 @@ def render(cfg, out_path, music=None, progress=None, start=0, end=None):
     seg = (dur + fade * (n - 1)) / n
 
     ow, oh = int(W * OVERSAMPLE), int(H * OVERSAMPLE)
-    sources = [None if sc.get("type") == "card" else cover(Image.open(sc["image"]), ow, oh)
-               for sc in scenes]
+    photo_idx = {}
+    paths = []
+    for sc in scenes:
+        if sc.get("type") == "card":
+            continue
+        photo_idx[id(sc)] = len(paths)
+        paths.append(sc["image"])
+    cache = SceneCache(paths, ow, oh)
 
     probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
     overlays = [None if sc.get("type") == "card" else scene_text_layer(sc, pal, probe)
                 for sc in scenes]
-
     logo = build_logo(cfg["logo"]) if cfg.get("logo") and os.path.exists(cfg["logo"]) else None
-    vig = make_vignette()
+    mult = _multiplier(pal)
 
-    band = np.zeros((H, W, 1), dtype=np.float32)
-    y0, y1 = int(H * 0.34), int(H * 0.97)
-    ramp = np.linspace(0, 1, y1 - y0, dtype=np.float32) ** 1.5
-    band[y0:y1, :, 0] = (0.56 * ramp)[:, None]
+    def compose(i, local, tt):
+        sc = scenes[i]
+        if sc.get("type") == "card":
+            return end_card(cfg, pal, logo, tt)
+        m = sc.get("motion") or {}
+        img = ken_burns(cache.get(photo_idx[id(sc)]), local, m.get("z0", 1.0),
+                        m.get("z1", 1.12), m.get("dx", 0.0), m.get("dy", 0.0))
+        img = img.point(GRADE_LUT)
+        img = ImageChops.multiply(img, mult)
+        lay = overlays[i]
+        if lay is not None:
+            a = ease(min(tt / 0.6, 1.0))
+            if i < n - 1:
+                a *= ease(min(max((seg - tt) / 0.5, 0.0), 1.0))
+            if a > 0.01:
+                if a < 0.999:
+                    lay = lay.copy()
+                    lay.putalpha(lay.getchannel("A").point(lambda v: int(v * a)))
+                rise = int(22 * (1 - ease(min(tt / 0.6, 1.0))))
+                canvas = img.convert("RGBA")
+                canvas.alpha_composite(lay, ((W - lay.width) // 2,
+                                             int(H * 0.855) - lay.height + rise))
+                img = canvas.convert("RGB")
+        return img
 
     total_frames = int(round(dur * FPS))
     end = total_frames if end is None else min(end, total_frames)
@@ -365,64 +441,41 @@ def render(cfg, out_path, music=None, progress=None, start=0, end=None):
     has_music = bool(music and os.path.exists(music))
     if has_music:
         cmd += ["-i", music]
-    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20",
+    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-threads", "1",
             "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.2",
-            "-x264-params", "keyint=60:min-keyint=30", "-movflags", "+faststart"]
+            "-x264-params", "keyint=60:min-keyint=30:rc-lookahead=5:ref=1:bframes=0",
+            "-movflags", "+faststart"]
     if has_music:
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+        cmd += ["-c:a", "aac", "-b:a", "160k", "-shortest"]
     cmd += [out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
-    rng = np.random.default_rng(11)
     for f in range(start, end):
         t = f / FPS
-        frame = np.zeros((H, W, 3), dtype=np.float32)
-        acc = 0.0
-        for i, sc in enumerate(scenes):
+        layers = []
+        for i in range(n):
             s0 = i * (seg - fade)
             s1 = s0 + seg
             if not (s0 - 1e-6 <= t < s1):
                 continue
-            local = (t - s0) / seg
             w = 1.0
             if i > 0:
                 w = min(w, (t - s0) / fade)
             if i < n - 1:
                 w = min(w, (s1 - t) / fade)
             w = min(max(w, 0.0), 1.0)
-            if w <= 0:
-                continue
+            if w > 0:
+                layers.append((w, compose(i, (t - s0) / seg, t - s0)))
 
-            if sc.get("type") == "card":
-                arr = np.asarray(end_card(cfg, pal, logo, t - s0), dtype=np.float32) / 255.0
-            else:
-                m = sc.get("motion") or {}
-                img = ken_burns(sources[i], local, m.get("z0", 1.0), m.get("z1", 1.12),
-                                m.get("dx", 0.0), m.get("dy", 0.0))
-                arr = grade(np.asarray(img, dtype=np.float32) / 255.0)
-                arr *= (1.0 - band)
-                lay = overlays[i]
-                if lay is not None:
-                    tt = t - s0
-                    a = ease(min(tt / 0.6, 1.0))
-                    if i < n - 1:
-                        a *= ease(min(max((seg - tt) / 0.5, 0.0), 1.0))
-                    if a > 0.01:
-                        l2 = lay.copy()
-                        if a < 0.999:
-                            l2.putalpha(l2.getchannel("A").point(lambda v: int(v * a)))
-                        rise = int(22 * (1 - ease(min(tt / 0.6, 1.0))))
-                        _paste(arr, np.asarray(l2, dtype=np.float32) / 255.0,
-                               (W - l2.width) // 2, int(H * 0.855) - l2.height + rise)
-            frame += arr * w
-            acc += w
+        if not layers:
+            frame = Image.new("RGB", (W, H), hex2rgb(pal["bg"]))
+        elif len(layers) == 1:
+            frame = layers[0][1]
+        else:
+            (w0, a), (w1, b) = layers[0], layers[1]
+            frame = Image.blend(a, b, w1 / (w0 + w1))
 
-        if acc > 0:
-            frame /= acc
-        frame *= vig
-        frame += rng.normal(0, 0.007, (H, W, 1)).astype(np.float32)
-        np.clip(frame, 0, 1, out=frame)
-        proc.stdin.write((frame * 255).astype(np.uint8).tobytes())
+        proc.stdin.write(frame.tobytes())
         if progress and f % 60 == 0:
             progress(f, total_frames)
 
