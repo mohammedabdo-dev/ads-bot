@@ -344,7 +344,7 @@ def main():
     app.add_handler(conv)
     app.add_handler(CommandHandler("help", help_cmd))
 
-    hook = os.environ.get("WEBHOOK_URL")
+    hook = os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     if hook:
         port = int(os.environ.get("PORT", 8080))
         secret = os.environ.get("WEBHOOK_SECRET", "ads")
