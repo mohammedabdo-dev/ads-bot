@@ -159,6 +159,9 @@ def build_config(job, out_path, duration=None):
 
 async def render_job(job, status_msg, ctx):
     """Render in a worker thread, updating the status message."""
+    if not os.path.exists(MUSIC):
+        log.info("generating music bed")
+        await asyncio.get_running_loop().run_in_executor(None, make_music, MUSIC, 30)
     cfg = build_config(job, job["out"])
     loop = asyncio.get_running_loop()
     last = {"t": 0.0, "pct": -1}
@@ -339,9 +342,6 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
-    if not os.path.exists(MUSIC):
-        log.info("generating music bed")
-        make_music(MUSIC, 30)
 
     app = Application.builder().token(token).build()
     conv = ConversationHandler(
