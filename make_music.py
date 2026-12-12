@@ -55,27 +55,19 @@ def lowpass(x, cutoff):
     return y
 
 
-def reverb(x, mix=0.32):
-    """Schroeder-ish reverb: parallel combs + series allpass."""
-    out = np.zeros(len(x) + SR, dtype=np.float32)
-    for d, g in ((0.0297, 0.79), (0.0371, 0.77), (0.0411, 0.75), (0.0437, 0.73)):
-        n = int(d * SR)
-        comb = np.zeros(len(x), dtype=np.float32)
-        buf = np.zeros(n, dtype=np.float32)
-        for i in range(len(x)):
-            v = buf[i % n]
-            comb[i] = v
-            buf[i % n] = x[i] + v * g
-        out[: len(x)] += comb / 4
-    for d, g in ((0.005, 0.7), (0.0017, 0.7)):
-        n = int(d * SR)
-        ap = out.copy()
-        for i in range(len(out)):
-            v = out[i]
-            w = out[i - n] if i >= n else 0.0
-            ap[i] = -g * v + w + g * ap[i - n] if i >= n else -g * v + w
-        out = ap
-    return x * (1 - mix) + out[: len(x)] * mix
+def reverb(x, mix=0.35, decay=2.4):
+    """Fast FFT convolution with a synthetic decaying-noise impulse response."""
+    rng = np.random.default_rng(5)
+    ir_len = int(1.6 * SR)
+    t = np.arange(ir_len) / SR
+    ir = rng.normal(0, 1, ir_len) * np.exp(-t * decay)
+    ir = np.convolve(ir, np.ones(12) / 12, mode="same")   # soften the tail
+    ir /= np.sqrt((ir ** 2).sum()) or 1.0
+    n = len(x) + ir_len
+    nfft = 1 << (n - 1).bit_length()
+    wet = np.fft.irfft(np.fft.rfft(x, nfft) * np.fft.rfft(ir, nfft), nfft)[: len(x)]
+    wet /= (np.abs(wet).max() or 1.0)
+    return (x * (1 - mix) + wet * mix * np.abs(x).max()).astype(np.float32)
 
 
 def make_music(out_path="/downloads/music.wav", dur=26.0):
