@@ -18,6 +18,7 @@ DEFAULT_DATA = {
     "menu": [],
     "password": None,
     "salt": None,
+    "owner_id": None,
 }
 
 
@@ -48,6 +49,18 @@ class Store:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self.data, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)
+
+    # --- owner
+    def owner_id(self):
+        """The shop owner's chat id: the claimed owner, else the env fallback."""
+        return self.data.get("owner_id") or self.owner_chat_id
+
+    def claim_owner(self, uid):
+        if not self.data.get("owner_id"):
+            self.data["owner_id"] = int(uid)
+            self.save()
+            return True
+        return False
 
     # --- shop fields
     def set_shop(self, field, value):
@@ -138,7 +151,8 @@ class Engine:
         return [{"text": "\n".join(lines), "buttons": rows}]
 
     def is_owner(self, uid):
-        return self.store.owner_chat_id is not None and int(uid) == int(self.store.owner_chat_id)
+        oid = self.store.owner_id()
+        return oid is not None and int(uid) == int(oid)
 
     def menu_text(self):
         items = self.store.data["menu"]
