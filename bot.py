@@ -147,16 +147,23 @@ async def render_job(job, status_msg, ctx):
     """Render in a worker thread, updating the status message."""
     cfg = build_config(job, job["out"])
     loop = asyncio.get_running_loop()
-    last = {"t": 0.0}
+    last = {"t": 0.0, "pct": -1}
 
     def progress(f, total):
         now = time.time()
-        if now - last["t"] < 12:
+        pct = int(100 * f / total)
+        if now - last["t"] < 15 or pct == last["pct"]:
             return
         last["t"] = now
-        pct = int(100 * f / total)
-        asyncio.run_coroutine_threadsafe(
-            status_msg.edit_text(f"بجهّز الفيديو… {pct}%"), loop)
+        last["pct"] = pct
+
+        async def _edit():
+            try:
+                await status_msg.edit_text(f"بجهّز الفيديو… {pct}%")
+            except Exception:
+                pass
+
+        asyncio.run_coroutine_threadsafe(_edit(), loop)
 
     await loop.run_in_executor(
         None, lambda: render_ad.render(cfg, job["out"], music=MUSIC, progress=progress))
