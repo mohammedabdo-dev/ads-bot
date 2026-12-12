@@ -49,8 +49,10 @@ MUSIC = (os.path.join(BASE, "music.wav") if os.path.exists(os.path.join(BASE, "m
          else os.path.join(WORK, "music.wav"))
 
 NAME, OFFER, PHONE, MEDIA, CONFIRM = range(5)
-MAX_PHOTOS = 8
+MAX_PHOTOS = 40      # hard guard only; any real count is fine
 MIN_PHOTOS = 2
+MAX_SECONDS = 45     # total ad length cap
+MIN_SCENE = 1.2      # seconds per photo at the shortest
 
 # neutral lines used to fill scenes when the shop's message is short
 FILLER = ["جودة تستاهل", "أسعار على قد الإيد", "مستنيينك", "اطلب دلوقتي"]
@@ -98,13 +100,25 @@ def split_phrases(text, want=3):
     return out[:want]
 
 
-def build_config(job, out_path, duration=24):
-    """Turn the collected job data into a render_ad config."""
-    photos = job["photos"]
+def build_config(job, out_path, duration=None):
+    """Turn the collected job data into a render_ad config.
+
+    Every photo gets a scene. The per-scene time shrinks as the count grows so
+    the ad stays short; past the length cap, evenly spaced photos are kept.
+    """
+    photos = list(job["photos"])
+    n = len(photos)
+    scene = max(MIN_SCENE, min(7.0, 26.0 / max(n, 4)))
+    if scene * n > MAX_SECONDS:
+        keep = max(2, int(MAX_SECONDS / MIN_SCENE) - 1)   # -1 leaves room for the end card
+        step = n / keep
+        photos = [photos[int(i * step)] for i in range(keep)]
+        n = len(photos)
+        scene = MIN_SCENE
+    fade = min(0.7, scene * 0.25)
+    total = round(scene * (n + 1), 2)          # photos + end card
+
     phrases = split_phrases(job["offer"], want=6)
-    n_scenes = max(4, min(len(photos) + 1, 6))
-    scenes = []
-    pi = 0
     motions = [
         {"z0": 1.0, "z1": 1.12, "dx": 0.3},
         {"z0": 1.12, "z1": 1.0, "dy": -0.2},
@@ -112,23 +126,22 @@ def build_config(job, out_path, duration=24):
         {"z0": 1.10, "z1": 1.0, "dx": 0.2, "dy": 0.2},
         {"z0": 1.02, "z1": 1.14, "dy": 0.25},
     ]
-    for i in range(n_scenes):
-        photo = photos[i % len(photos)]
+    scenes = []
+    pi = 0
+    for i in range(n):
         if pi < len(phrases):
             head = phrases[pi]
             pi += 1
+        elif scene >= 2.2 and i % 3 == 2:
+            head = FILLER[(i // 3) % len(FILLER)]
         else:
-            head = FILLER[i % len(FILLER)]
+            head = None
         sub = None
         if i == 0 and pi < len(phrases):
             sub = phrases[pi]
             pi += 1
-        scenes.append({
-            "image": photo,
-            "headline": head,
-            "sub": sub,
-            "motion": motions[i % len(motions)],
-        })
+        scenes.append({"image": photos[i], "headline": head, "sub": sub,
+                       "motion": motions[i % len(motions)]})
     scenes.append({"type": "card"})
     return {
         "business": job["name"],
@@ -136,8 +149,8 @@ def build_config(job, out_path, duration=24):
         "offer": job["offer"][:60],
         "phone": job["phone"],
         "logo": job.get("logo"),
-        "duration": duration,
-        "crossfade": 0.7,
+        "duration": duration or total,
+        "crossfade": fade,
         "music": MUSIC,
         "out": out_path,
         "scenes": scenes,
@@ -213,7 +226,8 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["phone"] = raw
     ctx.user_data["photos"] = []
     await update.message.reply_text(
-        f"ابعت من {MIN_PHOTOS} لـ {MAX_PHOTOS} صور للمحل أو المنتجات، صورة صورة.\n"
+        "ابعت صور المحل أو المنتجات، صورة صورة (٢ على الأقل، ومفيش حد أقصى).\n"
+        "كل صورة بتاخد مشهد في الفيديو، وكل ما الصور تزيد المشهد بيقصر عشان الفيديو يفضل قصير.\n"
         "لو عندك لوجو ابعته كـ ملف (Document) وهستخدم ألوانه في الفيديو.\n\n"
         "لما تخلص اضغط الزرار تحت.",
         reply_markup=InlineKeyboardMarkup([[
@@ -225,7 +239,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     photos = ctx.user_data.setdefault("photos", [])
     if len(photos) >= MAX_PHOTOS:
-        await msg.reply_text(f"كفاية {MAX_PHOTOS} صور. اضغط \"خلصت الصور\".")
+        await msg.reply_text(f"وصلت للحد الأقصى ({MAX_PHOTOS} صورة). اضغط \"خلصت الصور\".")
         return MEDIA
     tg_file = msg.photo[-1] if msg.photo else msg.document
     if tg_file is None:
@@ -237,7 +251,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     photos.append(path)
     n = len(photos)
     hint = "" if n >= MIN_PHOTOS else f"\nمحتاج {MIN_PHOTOS - n} صور كمان على الأقل."
-    await msg.reply_text(f"تم استلام صورة ({n}/{MAX_PHOTOS}).{hint}")
+    await msg.reply_text(f"تم استلام صورة ({n}).{hint}")
     return MEDIA
 
 
@@ -269,7 +283,7 @@ async def done_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"• التواصل: {d['phone']}\n"
         f"• الصور: {len(photos)}\n"
         f"• اللوجو: {'موجود' if d.get('logo') else 'مش موجود'}\n\n"
-        "الفيديو هيطلع ٢٤ ثانية، عمودي 1080×1920.",
+        f"الفيديو هيطلع حوالي {int(round(min(MAX_SECONDS, max(MIN_SCENE, min(7.0, 26.0 / max(len(photos), 4))) * (len(photos) + 1))))} ثانية، عمودي 1080×1920.",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("ابدأ التصميم 🎬", callback_data="render"),
             InlineKeyboardButton("ابدأ من الأول", callback_data="restart")]]))
