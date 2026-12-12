@@ -45,7 +45,8 @@ log = logging.getLogger("ads-bot")
 BASE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(tempfile.gettempdir(), "adbot")
 os.makedirs(WORK, exist_ok=True)
-MUSIC = os.path.join(WORK, "music.wav")
+MUSIC = (os.path.join(BASE, "music.wav") if os.path.exists(os.path.join(BASE, "music.wav"))
+         else os.path.join(WORK, "music.wav"))
 
 NAME, OFFER, PHONE, MEDIA, CONFIRM = range(5)
 MAX_PHOTOS = 8
@@ -359,11 +360,11 @@ def main():
             listen="0.0.0.0", port=port,
             url_path=f"hook/{secret}",
             webhook_url=f"{hook.rstrip('/')}/hook/{secret}",
-            drop_pending_updates=True,
+            drop_pending_updates=False,
             allowed_updates=Update.ALL_TYPES,
         )
     else:
-        app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+        app.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
